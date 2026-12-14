@@ -2696,6 +2696,15 @@ textarea:focus {
   .dedication__edit { opacity: 1; }
 }
 
+@media (max-width: 520px) and (orientation: portrait) {
+  #dedication {
+    top: clamp(140px, 19.5%, 190px);
+    padding: 9px 12px;
+    max-width: calc(50% - 42px);
+  }
+  #dedication .dedication__line { margin: 6px 0 4px; }
+}
+
 
 /* ============================================================
    手势训练师面板（gesture-learn.js 动态注入）

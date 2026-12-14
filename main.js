@@ -15,7 +15,7 @@ let clock;
 let treeRoot;
 let treePoints, treeUniforms;
 let ringGroup;
-let heartGroup, heartLight, heartGlow;
+let rabbitTopper;
 let photoObjects = [];
 
 const _v = new THREE.Vector3();
@@ -118,6 +118,7 @@ function demoDataURL(title, sub, c1, c2) {
 const TREE_H = 9.6;
 const TREE_BOTTOM = -4.8;
 const TREE_R = 4.5;
+const MIN_FRAMING_ASPECT = 0.62;
 
 function coneRadius(t) { return TREE_R * Math.pow(1 - t, 0.86); }
 function treePoint(t, angle, jitter = 0) {
@@ -308,45 +309,67 @@ function buildGroundRings() {
   treeRoot.add(ringGroup);
 }
 
-/** 树顶发光心形（替代实心灯泡） */
-function buildTopHeart() {
-  heartGroup = new THREE.Group();
-  const pts = [];
-  for (let i = 0; i < 1400; i++) {
-    const t = Math.random() * Math.PI * 2;
-    const x = 16 * Math.pow(Math.sin(t), 3);
-    const y = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
-    pts.push(x * 0.028 + rand(-0.02, 0.02), y * 0.028 + rand(-0.02, 0.02), rand(-0.06, 0.06));
-  }
-  const pos = new Float32Array(pts);
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-  const mat = new THREE.PointsMaterial({
-    color: 0xff9fc4, size: 0.13, map: radialTexture("rgba(255,255,255,1)", "rgba(255,160,200,0.4)", "rgba(255,120,180,0)"),
-    transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false,
+/** 树顶垂耳兔与暖金色星光 */
+function buildRabbitTopper() {
+  const group = new THREE.Group();
+  // 沿用原来树顶爱心的中心位置。
+  group.position.y = TREE_BOTTOM + TREE_H + 0.55;
+  treeRoot.add(group);
+
+  const glow = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: radialTexture("rgba(255,216,156,0.8)", "rgba(221,141,78,0.34)", "rgba(220,145,88,0)"),
+    transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
+  }));
+  glow.renderOrder = -1;
+  group.add(glow);
+
+  const map = new THREE.TextureLoader().load("./assets/lop-rabbit.png");
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 4;
+  const rabbit = new THREE.Sprite(new THREE.SpriteMaterial({
+    map, depthWrite: false, toneMapped: false, sizeAttenuation: true,
+  }));
+  rabbit.scale.set(1.13, 1.06, 1);
+  rabbit.renderOrder = 1;
+  group.add(rabbit);
+
+  const stars = new THREE.Group();
+  const starMap = rabbitSparkleTexture();
+  const sparkles = [
+    [-0.62, 0.27, 0.11, 0.4], [0.65, 0.02, 0.09, 2.6],
+    [-0.68, -0.26, 0.06, 4.2], [0.51, 0.48, 0.07, 5.5],
+  ].map(([x, y, size, phase]) => {
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: starMap, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
+    }));
+    sprite.position.x = x;
+    stars.add(sprite);
+    return { sprite, y, size, phase };
   });
-  heartGroup.add(new THREE.Points(geo, mat));
-  heartGroup.position.set(0, TREE_BOTTOM + TREE_H + 0.55, 0);
+  group.add(stars);
+  return { rabbit, glow, stars, sparkles };
+}
 
-  heartLight = new THREE.PointLight(0xffb0cf, 3.5, 22, 1.8);
-  heartGroup.add(heartLight);
-
-  heartGlow = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: radialTexture("rgba(255,225,240,0.95)", "rgba(255,150,195,0.4)", "rgba(255,120,180,0)"),
-    color: 0xffc8de, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.85,
-  }));
-  heartGlow.scale.set(3.6, 3.6, 1);
-  heartGroup.add(heartGlow);
-
-  // 第二层更大更淡的外晕，营造柔和光雾
-  const heartAura = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: radialTexture("rgba(255,200,225,0.5)", "rgba(255,140,190,0.18)", "rgba(255,120,180,0)"),
-    color: 0xffd0e2, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.5,
-  }));
-  heartAura.scale.set(6.2, 6.2, 1);
-  heartGroup.add(heartAura);
-
-  treeRoot.add(heartGroup);
+function rabbitSparkleTexture() {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 64;
+  const ctx = canvas.getContext("2d");
+  const halo = ctx.createRadialGradient(32, 32, 0, 32, 32, 29);
+  halo.addColorStop(0, "rgba(255,214,148,0.54)");
+  halo.addColorStop(1, "rgba(255,183,98,0)");
+  ctx.fillStyle = halo;
+  ctx.fillRect(0, 0, 64, 64);
+  ctx.fillStyle = "#fff1cc";
+  ctx.beginPath();
+  ctx.moveTo(32, 3);
+  ctx.quadraticCurveTo(34, 29, 57, 32);
+  ctx.quadraticCurveTo(34, 34, 32, 61);
+  ctx.quadraticCurveTo(30, 34, 7, 32);
+  ctx.quadraticCurveTo(30, 29, 32, 3);
+  ctx.fill();
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
 }
 
 function buildStars() {
@@ -425,8 +448,8 @@ function createPhotoObject(rec) {
   return obj;
 }
 
-export function addPhoto(src, caption) {
-  const rec = { id: nextPhotoId(), src, caption: caption || "圣诞回忆" };
+export function addPhoto(src, caption, albumId = null) {
+  const rec = { id: nextPhotoId(), src, caption: caption || "圣诞回忆", albumId };
   photos.push(rec);
   if (booted) createPhotoObject(rec);
   bus.emit("photo:added", rec);
@@ -542,15 +565,24 @@ function animate() {
     r.material.opacity = (0.35 + spreadCur * 0.4) * fadeCur;
   });
 
-  // 心形呼吸（跟随整体淡出）
-  const pulse = 0.85 + 0.15 * Math.sin(time * 2.1);
-  heartLight.intensity = (2.8 + pulse * 1.2) * fadeCur;
-  heartGlow.material.opacity = (0.6 + pulse * 0.3) * fadeCur;
-  heartGlow.scale.setScalar(3.0 + pulse * 0.5);
-  heartGroup.rotation.z = Math.sin(time * 0.5) * 0.06;
+  // 星光始终围在兔子两侧，树旋转时也能看清垂耳和帽子。
+  controls.update();
+  const { rabbit, glow, stars, sparkles } = rabbitTopper;
+  const pulse = 0.5 + 0.5 * Math.sin(time * 1.7);
+  rabbit.position.y = Math.sin(time * 1.35) * 0.027;
+  rabbit.material.rotation = Math.sin(time * 0.95) * 0.035;
+  rabbit.material.opacity = fadeCur;
+  glow.material.opacity = (0.50 + pulse * 0.12) * fadeCur;
+  glow.scale.set(2.9 + pulse * 0.2, 2.6 + pulse * 0.16, 1);
+  stars.rotation.y = Math.atan2(camera.position.x, camera.position.z) - treeRoot.rotation.y;
+  for (const { sprite, y, size, phase } of sparkles) {
+    const twinkle = 0.5 + 0.5 * Math.sin(time * 2.35 + phase);
+    sprite.position.y = y + Math.sin(time * 1.4 + phase) * 0.035;
+    sprite.scale.setScalar(size * (0.7 + 0.42 * twinkle));
+    sprite.material.opacity = (0.3 + 0.62 * twinkle) * fadeCur;
+  }
 
   updatePhotos(time, fadeCur);
-  controls.update();
   renderer.render(scene, camera);
 }
 
@@ -563,8 +595,6 @@ export function bootScene() {
 
   const canvas = document.getElementById("scene-canvas");
   renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: "high-performance" });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.setSize(window.innerWidth, window.innerHeight, false);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.15;
@@ -573,7 +603,7 @@ export function bootScene() {
   scene.background = new THREE.Color(0x030a10);
   scene.fog = new THREE.FogExp2(0x030a10, 0.006);
 
-  camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 400);
+  camera = new THREE.PerspectiveCamera(55, 1, 0.1, 400);
   camera.position.set(0, 1.2, 19);
 
   controls = new OrbitControls(camera, renderer.domElement);
@@ -593,18 +623,26 @@ export function bootScene() {
   buildStars();
   buildTreeParticles();
   buildGroundRings();
-  buildTopHeart();
+  rabbitTopper = buildRabbitTopper();
 
   // 照片由 app.js 在启动时从 /api/photos 自动加载，这里不再塞默认示例图。
   // 若调用方已提前 addPhoto（如 localStorage 恢复），则正常创建其 3D 对象。
   photos.forEach(createPhotoObject);
 
-  window.addEventListener("resize", () => {
-    camera.aspect = window.innerWidth / window.innerHeight;
+  function resizeScene() {
+    const width = Math.max(canvas.clientWidth, 1);
+    const height = Math.max(canvas.clientHeight, 1);
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    camera.aspect = width / height;
+    // 竖屏保留整棵树的横向空间，滚轮和手势仍可主动缩放。
+    camera.zoom = Math.min(1, camera.aspect / MIN_FRAMING_ASPECT);
     camera.updateProjectionMatrix();
-    renderer.setSize(window.innerWidth, window.innerHeight, false);
-    if (treeUniforms) treeUniforms.uDpr.value = Math.min(window.devicePixelRatio || 1, 2);
-  });
+    if (renderer.getPixelRatio() !== pixelRatio) renderer.setPixelRatio(pixelRatio);
+    renderer.setSize(width, height, false);
+    treeUniforms.uDpr.value = pixelRatio;
+  }
+  resizeScene();
+  window.addEventListener("resize", resizeScene);
 
   animate();
   bus.emit("scene:ready");

@@ -212,7 +212,8 @@ bus.on("ui:toast", ({ msg, dur }) => showToast(msg, dur));
    一·五、题字（To: xxx）—— 编辑 / 自适应字号 / 本地保存
    ============================================================ */
 const DEDICATION_KEY = "xmas-dedication-v1";
-let dedicationText = "亲爱的";
+const DEFAULT_DEDICATION = els.dedicationName.textContent.trim();
+let dedicationText = DEFAULT_DEDICATION;
 
 // 依据字数与中文占比计算合适的字号，保证长文本不会撑破容器或遮挡圣诞树
 function fitName(el, text) {
@@ -288,8 +289,8 @@ window.addEventListener("resize", () => {
 
 // 初始化：读取本地保存的题字
 (() => {
-  let saved = "亲爱的";
-  try { saved = localStorage.getItem(DEDICATION_KEY) ?? "亲爱的"; } catch (e) { /* 忽略 */ }
+  let saved = DEFAULT_DEDICATION;
+  try { saved = localStorage.getItem(DEDICATION_KEY) ?? DEFAULT_DEDICATION; } catch (e) { /* 忽略 */ }
   applyDedication(saved);
 })();
 
@@ -976,6 +977,75 @@ els.viewer.querySelector(".photo-viewer__backdrop").addEventListener("click", ()
 /* ============================================================
    八、回忆面板（照片墙）
    ============================================================ */
+let albumQueue = Promise.resolve();
+const hiddenRootPhotos = new Set();
+
+function queueAlbumAction(action) {
+  const pending = albumQueue.then(action);
+  albumQueue = pending.catch(() => {});
+  return pending;
+}
+
+function refreshAlbum() {
+  return queueAlbumAction(async () => {
+    try {
+      const res = await fetch("./api/photos", { cache: "no-store" });
+      if (!res.ok) return;
+      const { photos: saved } = await res.json();
+      if (!Array.isArray(saved)) return;
+      const ids = new Set(saved.map(item => item.id));
+      for (const rec of [...photos]) {
+        if (rec.albumId && !ids.has(rec.albumId)) removePhoto(rec.id);
+      }
+      const existing = new Set(photos.map(rec => rec.src));
+      for (const [index, item] of saved.entries()) {
+        if (!item.url || existing.has(item.url) || hiddenRootPhotos.has(item.url)) continue;
+        addPhoto(item.url, item.name || `回忆 ${String(index + 1).padStart(2, "0")}`, item.id);
+        existing.add(item.url);
+      }
+    } catch (error) {
+      console.warn("回忆相册加载失败", error);
+    }
+  });
+}
+
+function saveAlbumItem(src, name) {
+  return queueAlbumAction(async () => {
+    const res = await fetch("./api/photos", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ src, name }),
+    });
+    if ([404, 405, 501].includes(res.status) && !res.headers.get("Content-Type")?.includes("application/json")) {
+      addPhoto(src, name);
+      return false;
+    }
+    const item = await res.json();
+    if (!res.ok || !item.id || !item.url) throw new Error(item.error || "照片保存失败，请重试");
+    if (!photos.some(rec => rec.albumId === item.id)) addPhoto(item.url, item.name || name, item.id);
+    return true;
+  });
+}
+
+async function removeAlbumItem(rec, button) {
+  button.disabled = true;
+  try {
+    await queueAlbumAction(async () => {
+      if (rec.albumId) {
+        const res = await fetch(`./api/photos/${rec.albumId}`, { method: "DELETE" });
+        if (!res.ok) throw new Error("照片移除失败，请重试");
+      } else {
+        hiddenRootPhotos.add(rec.src);
+      }
+      removePhoto(rec.id);
+    });
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function renderMemory() {
   els.memoryList.innerHTML = "";
   photos.forEach((rec, i) => {
@@ -1002,7 +1072,7 @@ function renderMemory() {
     del.className = "memory-card__remove";
     del.setAttribute("aria-label", "删除照片");
     del.textContent = "×";
-    del.addEventListener("click", (e) => { e.stopPropagation(); removePhoto(rec.id); });
+    del.addEventListener("click", (e) => { e.stopPropagation(); removeAlbumItem(rec, del); });
     card.appendChild(del);
 
     const open = () => { closeMemory(); openViewer(rec); };
@@ -1020,6 +1090,7 @@ function openMemory() {
   els.memoryPanel.classList.add("is-open");
   els.memoryScrim.classList.add("is-open");
   root.classList.add("panel-open");
+  refreshAlbum();
 }
 function closeMemory() {
   els.memoryPanel.classList.remove("is-open");
@@ -1029,21 +1100,43 @@ function closeMemory() {
 els.memoryBtn.addEventListener("click", openMemory);
 els.memoryClose.addEventListener("click", closeMemory);
 els.memoryScrim.addEventListener("click", closeMemory);
+window.addEventListener("focus", refreshAlbum);
+refreshAlbum();
 
 /** 批量添加图片文件 */
-function addFiles(files) {
-  let n = 0;
-  for (const f of files) {
-    if (!f.type.startsWith("image/")) continue;
+function readPhotoFile(file) {
+  return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = (e) => {
-      addPhoto(e.target.result, f.name.replace(/\.[^.]+$/, ""));
-      n++;
-      if (n === 1) showToast("回忆已落在树上 ✦");
-    };
-    reader.readAsDataURL(f);
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error("无法读取这张照片"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function saveAlbumItems(items) {
+  let saved = 0;
+  let temporary = 0;
+  let failures = 0;
+  let lastError;
+  for (const { file, src, name } of items) {
+    try {
+      if (await saveAlbumItem(file ? await readPhotoFile(file) : src, name)) saved++;
+      else temporary++;
+    } catch (error) {
+      failures++;
+      lastError = error;
+    }
   }
-  if (![...files].some(f => f.type.startsWith("image/"))) showToast("请选择图片文件");
+  if (failures) showToast(saved ? `已保存 ${saved} 张，另有 ${failures} 张保存失败` : lastError.message, 4000);
+  else if (temporary) showToast(`已添加 ${temporary} 张，仅在当前页面显示`, 3500);
+  else if (saved) showToast(`已保存 ${saved} 张照片 ✦`);
+}
+
+function addFiles(files) {
+  const items = [...files].filter(file => file.type.startsWith("image/"))
+    .map(file => ({ file, name: file.name.replace(/\.[^.]+$/, "") }));
+  if (!items.length) return showToast("请选择图片文件");
+  saveAlbumItems(items);
 }
 
 els.dropzone.addEventListener("click", () => els.fileInput.click());
@@ -1060,50 +1153,27 @@ els.dropzone.addEventListener("drop", (e) => addFiles(e.dataTransfer.files));
 els.textAdd.addEventListener("click", () => {
   const text = els.textInput.value.trim();
   if (!text) { showToast("先粘贴图片链接或路径"); return; }
-  const tokens = text.split(/[\s,，、;；]+/).filter(Boolean);
+  const tokens = text.match(/data:image\/[\w.+-]+;base64,[A-Za-z0-9+/]+={0,2}|[^\s,，、;；]+/gi) || [];
   const valid = tokens.filter(t =>
     /^https?:\/\//i.test(t) || /^data:image\//i.test(t) || /\.(png|jpe?g|gif|webp|avif)(\?.*)?$/i.test(t)
   );
   if (!valid.length) { showToast("没识别到图片链接，请检查格式"); return; }
-  valid.forEach((url, i) => {
-    const name = decodeURIComponent(url.split("/").pop() || "").replace(/\?.*/, "").replace(/\.[^.]+$/, "") || `回忆 ${i + 1}`;
-    addPhoto(url, name.slice(0, 12));
+  const items = valid.map((src, i) => {
+    let name = `回忆 ${i + 1}`;
+    if (!/^data:image\//i.test(src)) {
+      const filename = src.split(/[?#]/)[0].split("/").pop();
+      try { name = decodeURIComponent(filename).replace(/\.[^.]+$/, "") || name; } catch { /* 保留默认名称 */ }
+    }
+    return { src, name: name.slice(0, 12) };
   });
   els.textInput.value = "";
-  showToast(`已从文档插入 ${valid.length} 张照片 ✦`);
+  saveAlbumItems(items);
 });
 
 /* ============================================================
    九、开场 / 摄像头 / 全屏
    ============================================================ */
 function hideIntro() { els.intro.classList.add("is-leaving"); }
-
-// 自动把项目根目录里的图片挂到树上（服务器 /api/photos 扫描）。
-// 只加载一次；用 url 去重，避免和用户通过面板上传的同名图重复。
-let localPhotosLoaded = false;
-async function loadLocalPhotos() {
-  if (localPhotosLoaded) return;
-  localPhotosLoaded = true;
-  try {
-    const res = await fetch("./api/photos");
-    if (!res.ok) return;
-    const data = await res.json();
-    const list = Array.isArray(data.photos) ? data.photos : [];
-    if (!list.length) return;
-    const existing = new Set(photos.map(p => p.src));
-    let added = 0;
-    for (const item of list) {
-      if (!item.url || existing.has(item.url)) continue;
-      const caption = item.name || `回忆 ${String(added + 1).padStart(2, "0")}`;
-      addPhoto(item.url, caption);
-      existing.add(item.url);
-      added++;
-    }
-    if (added) setTimeout(() => showToast(`已把 ${added} 张照片挂上树 ✦`, 2600), 500);
-  } catch (e) {
-    console.warn("本地照片加载失败", e);
-  }
-}
 
 /* ---- 首次进入引导卡：让新用户一眼学会核心手势 + 找到净屏观赏入口 ---- */
 const WELCOME_SEEN_KEY = "xmas-welcome-seen-v1";
@@ -1130,7 +1200,6 @@ if (els.welcomeClose) els.welcomeClose.addEventListener("click", dismissWelcome)
 function enterExperience(withCamera) {
   hideIntro();
   bootScene();
-  loadLocalPhotos();          // 根目录图片自动上树（无需手动删默认图/上传）
   root.classList.toggle("is-live", withCamera);
   els.cameraPanel.classList.toggle("is-visible", withCamera);
   els.cameraPanel.classList.toggle("is-collapsed", !withCamera);
