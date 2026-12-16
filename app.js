@@ -483,6 +483,9 @@ function updateGesture(results) {
     pointSince[0] = pointSince[1] = 0;
     pinchSince[0] = pinchSince[1] = 0;
     okSince[0] = okSince[1] = 0;
+    // 轨迹按时间自然淡出：手离开后继续裁掉过期点，画布才能回到"无内容"状态
+    const cutoff = now() - 1400;
+    while (gesture.palmPath.length && gesture.palmPath[0].t < cutoff) gesture.palmPath.shift();
     gesture.pathActive = false;
     gesture.mode = "idle";
     renderDebug("未检测到手\n把手伸到摄像头前试试");
@@ -660,22 +663,38 @@ window.addEventListener("resize", resizeTrail);
 resizeTrail();
 
 // 全屏视觉：手掌轨迹 + 手部骨架 + 食指指尖准星（镜像坐标，与用户视角一致）
+let trailDirty = false;   // 上一帧是否画过东西；没画过就不必清屏
+
 function drawTrail() {
   const W = window.innerWidth, H = window.innerHeight;
-  trailCtx.clearRect(0, 0, W, H);
-
-  // —— 手掌运动轨迹 ——
   const path = gesture.palmPath;
+  const hasSkeleton = trackingVisible && currentLandmarks.length > 0;
+  if (path.length < 3 && !hasSkeleton) {
+    if (trailDirty) { trailCtx.clearRect(0, 0, W, H); trailDirty = false; }
+    return;
+  }
+  trailCtx.clearRect(0, 0, W, H);
+  trailDirty = true;
+
+  // —— 手掌运动轨迹：按"年龄"分 6 档，每档合并成一条路径描边，代替逐段描边 ——
   if (path.length >= 3) {
-    for (let i = 1; i < path.length; i++) {
-      const a = path[i - 1], b = path[i];
-      const age = clamp((now() - b.t) / 1400);
-      const alpha = (1 - age) * 0.5;
-      if (alpha <= 0) continue;
+    const BUCKETS = 6;
+    const t = now();
+    for (let b = 0; b < BUCKETS; b++) {
+      const from = b / BUCKETS, to = (b + 1) / BUCKETS;
       trailCtx.beginPath();
-      trailCtx.moveTo(a.x * W, a.y * H);
-      trailCtx.lineTo(b.x * W, b.y * H);
-      trailCtx.strokeStyle = `rgba(255,220,150,${alpha})`;
+      let any = false;
+      for (let i = 1; i < path.length; i++) {
+        const p = path[i - 1], q = path[i];
+        const age = clamp((t - q.t) / 1400);
+        if (age < from || age >= to) continue;
+        trailCtx.moveTo(p.x * W, p.y * H);
+        trailCtx.lineTo(q.x * W, q.y * H);
+        any = true;
+      }
+      if (!any) continue;
+      const age = (from + to) / 2;
+      trailCtx.strokeStyle = `rgba(255,220,150,${(1 - age) * 0.5})`;
       trailCtx.lineWidth = (1 - age) * 5 + 1;
       trailCtx.lineCap = "round";
       trailCtx.stroke();
@@ -690,7 +709,7 @@ function drawTrail() {
     trailCtx.fill();
   }
 
-  if (!trackingVisible || !currentLandmarks.length) return;
+  if (!hasSkeleton) return;
 
   // media landmark 是摄像头原始坐标（未镜像）；屏幕坐标需 x → 1-x
   const sx = (p) => (1 - p.x) * W;
@@ -699,24 +718,29 @@ function drawTrail() {
   const line = isPoint ? "rgba(150,240,205," : "rgba(196,224,255,";
   const dot = isPoint ? "rgba(170,255,220," : "rgba(232,240,255,";
 
+  // 骨架连线（低透明度，不喧宾夺主）与关节小点：每只手各合并成一条路径
+  trailCtx.strokeStyle = line + "0.32)";
+  trailCtx.fillStyle = dot + "0.55)";
+  trailCtx.lineWidth = 2;
+  trailCtx.lineCap = "round";
   currentLandmarks.forEach((lm) => {
-    // 骨架连线（低透明度，不喧宾夺主）
-    trailCtx.strokeStyle = line + "0.32)";
-    trailCtx.lineWidth = 2;
-    trailCtx.lineCap = "round";
+    trailCtx.beginPath();
     for (const [a, b] of CONNECTIONS) {
-      trailCtx.beginPath();
       trailCtx.moveTo(sx(lm[a]), sy(lm[a]));
       trailCtx.lineTo(sx(lm[b]), sy(lm[b]));
-      trailCtx.stroke();
     }
-    // 关节小点
-    trailCtx.fillStyle = dot + "0.55)";
+    trailCtx.stroke();
+
+    trailCtx.beginPath();
     for (let i = 0; i < lm.length; i++) {
-      trailCtx.beginPath();
-      trailCtx.arc(sx(lm[i]), sy(lm[i]), i === 8 ? 3.4 : 2, 0, Math.PI * 2);
-      trailCtx.fill();
+      if (i === 8) continue;
+      trailCtx.moveTo(sx(lm[i]) + 2, sy(lm[i]));
+      trailCtx.arc(sx(lm[i]), sy(lm[i]), 2, 0, Math.PI * 2);
     }
+    trailCtx.fill();
+    trailCtx.beginPath();
+    trailCtx.arc(sx(lm[8]), sy(lm[8]), 3.4, 0, Math.PI * 2);
+    trailCtx.fill();
   });
 
   // —— 主导手的食指指尖准星 + 指向射线 ——
@@ -780,29 +804,42 @@ function drawTrail() {
 /* ============================================================
    五、UI 状态更新
    ============================================================ */
+const HUD_LABELS = {
+  idle: ["等待手势", "张开手掌，让树在光里舒展", () => 0.15],
+  fist: ["握拳 · 聚合", "星光收拢，化作一棵圣诞树", () => 1 - gesture.openness],
+  open: ["张开 · 绽放", "双手开合，缩放并扩散这棵树", () => gesture.openness],
+  pinch: ["捏合 · 悬浮", "星光悬停散开，看着这棵树", () => 0.9],
+  spin: ["旋掌 · 转动", "顺 / 逆时针转动手掌，让树旋转", () => 0.7],
+  point: ["指尖 · 牵引", "食指牵引星光，让光随笔尖流动", () => 1],
+  ok: ["OK · 心愿", "星光四散，一句只给你的话", () => 1],
+};
+const dockItems = [...els.gestureDock.querySelectorAll(".gesture-item")];
+const hud = { mode: null, meter: -1, handCount: -1, tracking: null };
+
+/** 每帧调用，但只在数值变化时才写 DOM */
 function updateHUD() {
-  const label = {
-    idle: ["等待手势", "张开手掌，让树在光里舒展", 0.15],
-    fist: ["握拳 · 聚合", "星光收拢，化作一棵圣诞树", 1 - gesture.openness],
-    open: ["张开 · 绽放", "双手开合，缩放并扩散这棵树", gesture.openness],
-    pinch: ["捏合 · 悬浮", "星光悬停散开，看着这棵树", 0.9],
-    spin: ["旋掌 · 转动", "顺 / 逆时针转动手掌，让树旋转", 0.7],
-    point: ["指尖 · 牵引", "食指牵引星光，让光随笔尖流动", 1],
-    ok: ["OK · 心愿", "星光四散，一句只给你的话", 1],
-  }[gesture.mode] || ["等待手势", "", 0.2];
-
-  els.gestureTitle.textContent = label[0];
-  els.gestureSub.textContent = label[1];
-  els.gestureMeter.style.transform = `scaleX(${clamp(label[2], 0.08, 1)})`;
-
-  const dockMode = gesture.mode === "pinch" ? "point" : gesture.mode;
-  els.gestureDock.querySelectorAll(".gesture-item").forEach(item => {
-    item.classList.toggle("is-active", item.dataset.gesture === dockMode);
-  });
-
-  els.handCount.textContent = gesture.handCount + " / 2";
-  els.cameraPanel.classList.toggle("is-tracking", gesture.handPresent);
-  els.videoPlaceholder.style.opacity = gesture.handPresent ? "0" : "1";
+  const label = HUD_LABELS[gesture.mode] || HUD_LABELS.idle;
+  if (hud.mode !== gesture.mode) {
+    hud.mode = gesture.mode;
+    els.gestureTitle.textContent = label[0];
+    els.gestureSub.textContent = label[1];
+    const dockMode = gesture.mode === "pinch" ? "point" : gesture.mode;
+    for (const item of dockItems) item.classList.toggle("is-active", item.dataset.gesture === dockMode);
+  }
+  const meter = Math.round(clamp(label[2](), 0.08, 1) * 100) / 100;
+  if (hud.meter !== meter) {
+    hud.meter = meter;
+    els.gestureMeter.style.transform = `scaleX(${meter})`;
+  }
+  if (hud.handCount !== gesture.handCount) {
+    hud.handCount = gesture.handCount;
+    els.handCount.textContent = gesture.handCount + " / 2";
+  }
+  if (hud.tracking !== gesture.handPresent) {
+    hud.tracking = gesture.handPresent;
+    els.cameraPanel.classList.toggle("is-tracking", gesture.handPresent);
+    els.videoPlaceholder.style.opacity = gesture.handPresent ? "0" : "1";
+  }
 }
 
 /* ============================================================
@@ -1000,7 +1037,7 @@ function refreshAlbum() {
       const existing = new Set(photos.map(rec => rec.src));
       for (const [index, item] of saved.entries()) {
         if (!item.url || existing.has(item.url) || hiddenRootPhotos.has(item.url)) continue;
-        addPhoto(item.url, item.name || `回忆 ${String(index + 1).padStart(2, "0")}`, item.id);
+        addPhoto(item.url, item.name || `回忆 ${String(index + 1).padStart(2, "0")}`, item.id, item.thumbUrl);
         existing.add(item.url);
       }
     } catch (error) {
@@ -1009,20 +1046,20 @@ function refreshAlbum() {
   });
 }
 
-function saveAlbumItem(src, name) {
+function saveAlbumItem(src, name, thumb) {
   return queueAlbumAction(async () => {
     const res = await fetch("./api/photos", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ src, name }),
+      body: JSON.stringify({ src, name, thumb }),
     });
     if ([404, 405, 501].includes(res.status) && !res.headers.get("Content-Type")?.includes("application/json")) {
-      addPhoto(src, name);
+      addPhoto(src, name, null, thumb);
       return false;
     }
     const item = await res.json();
     if (!res.ok || !item.id || !item.url) throw new Error(item.error || "照片保存失败，请重试");
-    if (!photos.some(rec => rec.albumId === item.id)) addPhoto(item.url, item.name || name, item.id);
+    if (!photos.some(rec => rec.albumId === item.id)) addPhoto(item.url, item.name || name, item.id, item.thumbUrl);
     return true;
   });
 }
@@ -1046,50 +1083,88 @@ async function removeAlbumItem(rec, button) {
   }
 }
 
-function renderMemory() {
-  els.memoryList.innerHTML = "";
-  photos.forEach((rec, i) => {
-    const card = document.createElement("div");
-    card.className = "memory-card";
-    card.tabIndex = 0;
+const memoryCards = new Map();   // rec.id → 卡片元素；增量同步时复用，避免整表重建导致图片重复解码
+let memoryDirty = true;          // 面板未打开期间有变更，打开时需要全量渲染
 
-    const img = document.createElement("img");
-    img.src = rec.src;
-    img.alt = rec.caption;
-    card.appendChild(img);
+function memoryCard(rec) {
+  const card = document.createElement("div");
+  card.className = "memory-card";
+  card.tabIndex = 0;
 
-    const idx = document.createElement("span");
-    idx.className = "memory-card__index";
-    idx.textContent = String(i + 1).padStart(2, "0");
-    card.appendChild(idx);
+  const img = document.createElement("img");
+  img.src = rec.thumb || rec.src;
+  img.alt = rec.caption;
+  card.appendChild(img);
 
-    const title = document.createElement("span");
-    title.className = "memory-card__title";
-    title.textContent = rec.caption;
-    card.appendChild(title);
+  const idx = document.createElement("span");
+  idx.className = "memory-card__index";
+  card.appendChild(idx);
 
-    const del = document.createElement("button");
-    del.className = "memory-card__remove";
-    del.setAttribute("aria-label", "删除照片");
-    del.textContent = "×";
-    del.addEventListener("click", (e) => { e.stopPropagation(); removeAlbumItem(rec, del); });
-    card.appendChild(del);
+  const title = document.createElement("span");
+  title.className = "memory-card__title";
+  title.textContent = rec.caption;
+  card.appendChild(title);
 
-    const open = () => { closeMemory(); openViewer(rec); };
-    card.addEventListener("click", open);
-    card.addEventListener("keydown", (e) => { if (e.key === "Enter") open(); });
-    els.memoryList.appendChild(card);
-  });
-  els.memoryCount.textContent = String(photos.length).padStart(2, "0");
+  const del = document.createElement("button");
+  del.className = "memory-card__remove";
+  del.setAttribute("aria-label", "删除照片");
+  del.textContent = "×";
+  del.addEventListener("click", (e) => { e.stopPropagation(); removeAlbumItem(rec, del); });
+  card.appendChild(del);
+
+  const open = () => { closeMemory(); openViewer(rec); };
+  card.addEventListener("click", open);
+  card.addEventListener("keydown", (e) => { if (e.key === "Enter") open(); });
+  return card;
 }
-bus.on("photo:added", renderMemory);
-bus.on("photo:removed", renderMemory);
-renderMemory();
+
+function numberMemoryCards() {
+  let i = 0;
+  for (const card of memoryCards.values()) {
+    const text = String(++i).padStart(2, "0");
+    const idx = card.querySelector(".memory-card__index");
+    if (idx.textContent !== text) idx.textContent = text;
+  }
+  const count = String(memoryCards.size).padStart(2, "0");
+  if (els.memoryCount.textContent !== count) els.memoryCount.textContent = count;
+}
+
+/** 全量渲染（面板打开时调用） */
+function renderMemory() {
+  els.memoryList.textContent = "";
+  memoryCards.clear();
+  for (const rec of photos) {
+    const card = memoryCard(rec);
+    memoryCards.set(rec.id, card);
+    els.memoryList.appendChild(card);
+  }
+  memoryDirty = false;
+  numberMemoryCards();
+}
+
+/** 增量同步：只新增 / 移除变化的卡片；面板未打开时只记脏 */
+function syncMemory() {
+  if (!els.memoryPanel.classList.contains("is-open")) { memoryDirty = true; return; }
+  const ids = new Set(photos.map(rec => rec.id));
+  for (const [id, card] of memoryCards) {
+    if (!ids.has(id)) { card.remove(); memoryCards.delete(id); }
+  }
+  for (const rec of photos) {
+    if (memoryCards.has(rec.id)) continue;
+    const card = memoryCard(rec);
+    memoryCards.set(rec.id, card);
+    els.memoryList.appendChild(card);
+  }
+  numberMemoryCards();
+}
+bus.on("photo:added", syncMemory);
+bus.on("photo:removed", syncMemory);
 
 function openMemory() {
   els.memoryPanel.classList.add("is-open");
   els.memoryScrim.classList.add("is-open");
   root.classList.add("panel-open");
+  if (memoryDirty) renderMemory();
   refreshAlbum();
 }
 function closeMemory() {
@@ -1113,6 +1188,24 @@ function readPhotoFile(file) {
   });
 }
 
+/** 生成缩略图（长边 ≤1024 的 JPEG）：树和相册列表用它，查看器仍用原图 */
+function makeThumbnail(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      const k = Math.min(1, 1024 / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(img.naturalWidth * k));
+      c.height = Math.max(1, Math.round(img.naturalHeight * k));
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      resolve(c.toDataURL("image/jpeg", 0.88));
+    };
+    img.onerror = () => reject(new Error("无法读取这张照片"));
+    img.src = src;
+  });
+}
+
 async function saveAlbumItems(items) {
   let saved = 0;
   let temporary = 0;
@@ -1120,7 +1213,13 @@ async function saveAlbumItems(items) {
   let lastError;
   for (const { file, src, name } of items) {
     try {
-      if (await saveAlbumItem(file ? await readPhotoFile(file) : src, name)) saved++;
+      const data = file ? await readPhotoFile(file) : src;
+      // 缩略图只给本机图片（data URL）生成；外链由服务端代抓，没有缩略图
+      let thumb = null;
+      if (/^data:image\//i.test(data)) {
+        try { thumb = await makeThumbnail(data); } catch { /* 浏览器解不了这张图（如 HEIC），退回原图 */ }
+      }
+      if (await saveAlbumItem(data, name, thumb)) saved++;
       else temporary++;
     } catch (error) {
       failures++;
@@ -1207,6 +1306,22 @@ function enterExperience(withCamera) {
   showWelcomeOnce();
 }
 
+/** 真正关闭摄像头：停止采集轨道、归零手势状态；点右上角摄像头图标可重新开启 */
+function stopCamera() {
+  if (!stream) return;
+  stream.getTracks().forEach(track => track.stop());
+  stream = null;
+  els.webcam.srcObject = null;
+  els.webcam.classList.remove("is-playing");
+  overlayCtx.clearRect(0, 0, els.overlay.width, els.overlay.height);
+  gesture.palmPath.length = 0;
+  updateGesture({ landmarks: [] });
+  smoothSpin = 0; gesture.spin = 0;   // 无手分支只衰减一步，关闭后没人再推进，这里直接归零
+  updateHUD();
+  els.cameraPanel.classList.remove("is-visible", "is-tracking");
+  showToast("摄像头已关闭 · 点右上角摄像头图标可重新开启", 2600);
+}
+
 async function startCamera() {
   if (stream) { enterExperience(true); startLoop(); return; }
 
@@ -1258,7 +1373,7 @@ els.cameraToggle.addEventListener("click", () => {
     startCamera();
   }
 });
-els.cameraClose.addEventListener("click", () => els.cameraPanel.classList.remove("is-visible"));
+els.cameraClose.addEventListener("click", stopCamera);
 
 // 手势训练师：初始化面板 + 顶栏入口
 initTrainer();
@@ -1328,7 +1443,7 @@ function startLoop() {
 
 // 无摄像头时也保持轨迹画布干净
 requestAnimationFrame(function idleDraw() {
-  if (!loopRunning) drawTrail();
+  if (!stream) drawTrail();
   requestAnimationFrame(idleDraw);
 });
 

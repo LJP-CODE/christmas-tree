@@ -17,6 +17,8 @@ let treePoints, treeUniforms;
 let ringGroup;
 let rabbitTopper;
 let photoObjects = [];
+const domLayer = document.getElementById("photo-dom-layer");
+let viewW = 1, viewH = 1;
 
 const _v = new THREE.Vector3();
 const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
@@ -42,43 +44,45 @@ function radialTexture(inner = "rgba(255,255,255,0.95)", mid = "rgba(180,220,255
   return t;
 }
 
-/** 带相框 + 标题的照片贴图；图片异步加载完成后刷新 */
-function frameTexture(image, caption) {
+/** 在 512×640 画布上画相框 + 照片 + 标题 */
+function drawFrame(ctx, drawn, caption) {
+  ctx.clearRect(0, 0, 512, 640);
+  const g = ctx.createLinearGradient(0, 0, 512, 640);
+  g.addColorStop(0, "#f6ead0"); g.addColorStop(0.5, "#d9bd8c"); g.addColorStop(1, "#9a7742");
+  ctx.fillStyle = g; roundRect(ctx, 6, 6, 500, 628, 16); ctx.fill();
+  ctx.strokeStyle = "rgba(70,44,16,0.5)"; ctx.lineWidth = 3; roundRect(ctx, 14, 14, 484, 612, 12); ctx.stroke();
+  ctx.fillStyle = "#0b1610"; roundRect(ctx, 30, 30, 452, 500, 6); ctx.fill();
+  if (drawn) {
+    ctx.save(); roundRect(ctx, 30, 30, 452, 500, 6); ctx.clip();
+    drawCover(ctx, drawn, 30, 30, 452, 500); ctx.restore();
+  } else {
+    ctx.fillStyle = "rgba(255,225,170,0.12)";
+    ctx.font = '64px "Apple Color Emoji","Segoe UI Emoji",serif';
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText("🎄", 256, 280);
+  }
+  ctx.fillStyle = "rgba(20,12,4,0.35)"; roundRect(ctx, 30, 546, 452, 62, 5); ctx.fill();
+  ctx.fillStyle = "#fff3d4"; ctx.font = '500 27px "Songti SC","SimSun",serif';
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  let text = String(caption || "圣诞回忆");
+  if (text.length > 12) text = text.slice(0, 11) + "…";
+  ctx.fillText(text, 256, 578);
+}
+
+/** 带相框 + 标题的照片贴图；图片异步加载完成后刷新。onBlocked：图片因跨域被拒时调用 */
+function frameTexture(image, caption, onBlocked) {
   const c = document.createElement("canvas");
   c.width = 512; c.height = 640;
   const ctx = c.getContext("2d");
-  const drawFrame = (drawn) => {
-    ctx.clearRect(0, 0, 512, 640);
-    const g = ctx.createLinearGradient(0, 0, 512, 640);
-    g.addColorStop(0, "#f6ead0"); g.addColorStop(0.5, "#d9bd8c"); g.addColorStop(1, "#9a7742");
-    ctx.fillStyle = g; roundRect(ctx, 6, 6, 500, 628, 16); ctx.fill();
-    ctx.strokeStyle = "rgba(70,44,16,0.5)"; ctx.lineWidth = 3; roundRect(ctx, 14, 14, 484, 612, 12); ctx.stroke();
-    ctx.fillStyle = "#0b1610"; roundRect(ctx, 30, 30, 452, 500, 6); ctx.fill();
-    if (drawn) {
-      ctx.save(); roundRect(ctx, 30, 30, 452, 500, 6); ctx.clip();
-      drawCover(ctx, drawn, 30, 30, 452, 500); ctx.restore();
-    } else {
-      ctx.fillStyle = "rgba(255,225,170,0.12)";
-      ctx.font = '64px "Apple Color Emoji","Segoe UI Emoji",serif';
-      ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText("🎄", 256, 280);
-    }
-    ctx.fillStyle = "rgba(20,12,4,0.35)"; roundRect(ctx, 30, 546, 452, 62, 5); ctx.fill();
-    ctx.fillStyle = "#fff3d4"; ctx.font = '500 27px "Songti SC","SimSun",serif';
-    ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    let text = String(caption || "圣诞回忆");
-    if (text.length > 12) text = text.slice(0, 11) + "…";
-    ctx.fillText(text, 256, 578);
-  };
-  drawFrame(null);
+  drawFrame(ctx, null, caption);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 4;
   if (image) {
     const img = new Image();
     img.crossOrigin = "anonymous";
-    img.onload = () => { drawFrame(img); tex.needsUpdate = true; };
-    img.onerror = () => {};
+    img.onload = () => { drawFrame(ctx, img, caption); tex.needsUpdate = true; };
+    img.onerror = () => onBlocked?.();
     img.src = image;
   }
   return tex;
@@ -415,7 +419,8 @@ const ENTRANCES = [
 
 function createPhotoObject(rec) {
   const glowTex = radialTexture("rgba(255,240,220,0.9)", "rgba(255,200,150,0.35)", "rgba(255,170,110,0)");
-  const tex = frameTexture(rec.src, rec.caption);
+  const image = rec.thumb || rec.src;
+  const tex = frameTexture(image, rec.caption, () => showAsDomPhoto(obj, image, rec.caption));
   const group = new THREE.Group();
   const plane = new THREE.Mesh(
     new THREE.PlaneGeometry(0.82, 1.02),
@@ -448,8 +453,43 @@ function createPhotoObject(rec) {
   return obj;
 }
 
-export function addPhoto(src, caption, albumId = null) {
-  const rec = { id: nextPhotoId(), src, caption: caption || "圣诞回忆", albumId };
+/**
+ * 外链图片没有 CORS 头时，WebGL 贴图会被浏览器拒绝。
+ * 降级：不带 crossOrigin 重新加载并画进 2D 画布，当作 DOM 元素叠在场景上显示。
+ * 被跨域污染的画布不能读像素、不能上传 WebGL，但可以正常显示。
+ */
+function showAsDomPhoto(o, image, caption) {
+  const img = new Image();
+  img.onload = () => {
+    if (!photoObjects.includes(o)) return;   // 加载期间照片已被移除
+    const c = document.createElement("canvas");
+    c.width = 512; c.height = 640;
+    drawFrame(c.getContext("2d"), img, caption);
+    o.dom = c;
+    o.plane.visible = false;
+    domLayer.appendChild(c);
+  };
+  img.src = image;
+}
+
+/** 把 DOM 画布照片摆到与 3D 照片一致的屏幕位置（投影 + 透视缩放 + 入场旋转） */
+function placeDomPhoto(o, ry, rz, opacity) {
+  camera.updateMatrixWorld();
+  _v.copy(o.group.position);
+  treeRoot.localToWorld(_v);
+  const depth = -_v.applyMatrix4(camera.matrixWorldInverse).z;
+  _v.applyMatrix4(camera.projectionMatrix);
+  // 投影矩阵第 5 个元素 = zoom / tan(fov/2)，乘半个视口高就是「每世界单位的像素数」
+  const pxPerUnit = (viewH / 2) * camera.projectionMatrix.elements[5];
+  const scale = pxPerUnit / depth * o.group.scale.x * treeRoot.scale.x * 1.02 / 640;
+  o.dom.style.transform = `translate(${(_v.x * 0.5 + 0.5) * viewW}px, ${(-_v.y * 0.5 + 0.5) * viewH}px)`
+    + ` translate(-50%, -50%) perspective(${pxPerUnit}px) rotateY(${o.baseRotY + ry}rad) rotate(${-rz}rad) scale(${scale})`;
+  o.dom.style.opacity = depth > camera.near ? opacity : 0;
+  o.dom.style.zIndex = Math.round(1e5 - depth * 1e3);
+}
+
+export function addPhoto(src, caption, albumId = null, thumb = null) {
+  const rec = { id: nextPhotoId(), src, caption: caption || "圣诞回忆", albumId, thumb: thumb || src };
   photos.push(rec);
   if (booted) createPhotoObject(rec);
   bus.emit("photo:added", rec);
@@ -462,6 +502,7 @@ export function removePhoto(id) {
   if (oi >= 0) {
     const o = photoObjects[oi];
     treeRoot.remove(o.group);
+    o.dom?.remove();
     o.plane.geometry.dispose(); o.plane.material.dispose();
     o.halo.geometry.dispose(); o.halo.material.map?.dispose(); o.halo.material.dispose();
     o.tex.dispose();
@@ -524,6 +565,7 @@ function updatePhotos(time, fade = 1) {
     o.group.rotateZ(rz);
     o.plane.material.opacity = opa * fade;
     o.halo.material.opacity = ((0.28 + 0.14 * Math.sin(time * 1.8 + o.phase)) * opa + o.highlight * 0.45) * fade;
+    if (o.dom) placeDomPhoto(o, ry, rz, opa * fade);
   }
 }
 
@@ -632,6 +674,7 @@ export function bootScene() {
   function resizeScene() {
     const width = Math.max(canvas.clientWidth, 1);
     const height = Math.max(canvas.clientHeight, 1);
+    viewW = width; viewH = height;
     const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
     camera.aspect = width / height;
     // 竖屏保留整棵树的横向空间，滚轮和手势仍可主动缩放。

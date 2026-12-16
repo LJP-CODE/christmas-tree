@@ -88,6 +88,23 @@ svg {
   touch-action: none;
 }
 
+/* 外链照片的 DOM 画布层：与场景画布同为 z-index 1，靠 DOM 顺序叠在场景之上、手势轨迹之下 */
+.photo-dom-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.photo-dom-layer canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 512px;
+  height: 640px;
+}
+
 #trail-canvas {
   position: absolute;
   inset: 0;
